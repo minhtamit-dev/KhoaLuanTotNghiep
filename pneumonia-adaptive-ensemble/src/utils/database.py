@@ -23,6 +23,36 @@ def init_database(db_path=DB_PATH):
     conn = get_db_connection(db_path)
     cursor = conn.cursor()
     
+    # 0. Bảng tài khoản người dùng (FR1, FR2 & Phân quyền RBAC: 'doctor' | 'admin')
+    cursor.execute("""
+    CREATE TABLE IF NOT EXISTS users (
+        id INTEGER PRIMARY KEY AUTOINCREMENT,
+        username TEXT UNIQUE NOT NULL COLLATE NOCASE,
+        full_name TEXT NOT NULL,
+        email TEXT UNIQUE NOT NULL COLLATE NOCASE,
+        password_hash TEXT NOT NULL,
+        salt TEXT NOT NULL,
+        role TEXT NOT NULL DEFAULT 'doctor' CHECK (role IN ('doctor', 'admin')),
+        created_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP
+    );
+    """)
+
+    # Bổ sung cột role nếu CSDL cũ chưa có cột này
+    user_cols = [row['name'] for row in cursor.execute("PRAGMA table_info(users);").fetchall()]
+    if 'role' not in user_cols:
+        cursor.execute("ALTER TABLE users ADD COLUMN role TEXT NOT NULL DEFAULT 'doctor';")
+
+    # 0b. Bảng phiên đăng nhập người dùng (FR2: Duy trì phiên làm việc, Ràng buộc Khóa ngoại tới users)
+    cursor.execute("""
+    CREATE TABLE IF NOT EXISTS user_sessions (
+        session_token TEXT PRIMARY KEY,
+        user_id INTEGER NOT NULL,
+        created_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP,
+        expires_at TIMESTAMP NOT NULL,
+        FOREIGN KEY (user_id) REFERENCES users(id) ON DELETE CASCADE
+    );
+    """)
+
     # 1. Bảng bệnh nhân (được ẩn danh hóa danh tính theo chuẩn y khoa HIPAA)
     cursor.execute("""
     CREATE TABLE IF NOT EXISTS patients (
@@ -34,19 +64,26 @@ def init_database(db_path=DB_PATH):
     );
     """)
     
-    # 2. Bảng kết quả chẩn đoán từ mô hình AI (Ràng buộc Khóa ngoại tới patients)
+    # 2. Bảng kết quả chẩn đoán từ mô hình AI (Ràng buộc Khóa ngoại tới patients và users)
     cursor.execute("""
     CREATE TABLE IF NOT EXISTS diagnoses (
         id INTEGER PRIMARY KEY AUTOINCREMENT,
         patient_id INTEGER NOT NULL,
+        user_id INTEGER,
         model_name TEXT NOT NULL,
         pneumonia_probability REAL NOT NULL,
         prediction TEXT NOT NULL,
         classification_threshold REAL DEFAULT 0.5,
         created_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP,
-        FOREIGN KEY (patient_id) REFERENCES patients(id) ON DELETE CASCADE
+        FOREIGN KEY (patient_id) REFERENCES patients(id) ON DELETE CASCADE,
+        FOREIGN KEY (user_id) REFERENCES users(id) ON DELETE SET NULL
     );
     """)
+
+    # Bổ sung cột user_id nếu CSDL cũ chưa có cột này
+    existing_cols = [row['name'] for row in cursor.execute("PRAGMA table_info(diagnoses);").fetchall()]
+    if 'user_id' not in existing_cols:
+        cursor.execute("ALTER TABLE diagnoses ADD COLUMN user_id INTEGER REFERENCES users(id) ON DELETE SET NULL;")
     
     # 3. Bảng thu thập nhận xét, đánh giá từ Bác sĩ Chẩn đoán hình ảnh (Ràng buộc Khóa ngoại tới diagnoses)
     cursor.execute("""
@@ -67,7 +104,7 @@ def init_database(db_path=DB_PATH):
     conn.commit()
     conn.close()
 
-def log_diagnosis(anonymized_code, model_name, prob, prediction, threshold=0.5, db_path=DB_PATH):
+def log_diagnosis(anonymized_code, model_name, prob, prediction, threshold=0.5, user_id=None, db_path=DB_PATH):
     """
     Ghi nhận một lượt chẩn đoán mới vào cơ sở dữ liệu an toàn.
     """
@@ -79,9 +116,9 @@ def log_diagnosis(anonymized_code, model_name, prob, prediction, threshold=0.5, 
         patient_id = cursor.fetchone()['id']
         
         cursor.execute("""
-        INSERT INTO diagnoses (patient_id, model_name, pneumonia_probability, prediction, classification_threshold)
-        VALUES (?, ?, ?, ?, ?)
-        """, (patient_id, model_name, float(prob), prediction, float(threshold)))
+        INSERT INTO diagnoses (patient_id, user_id, model_name, pneumonia_probability, prediction, classification_threshold)
+        VALUES (?, ?, ?, ?, ?, ?)
+        """, (patient_id, user_id, model_name, float(prob), prediction, float(threshold)))
         
         diag_id = cursor.lastrowid
         conn.commit()

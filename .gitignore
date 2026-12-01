@@ -1,4 +1,7 @@
 *.pt
 **/models/
-*.pt
-**/models/
+.venv/
+venv/
+**/__pycache__/
+*.pyc
+
